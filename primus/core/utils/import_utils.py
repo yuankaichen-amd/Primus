@@ -74,6 +74,20 @@ def get_model_provider(model_type="gpt"):
             glm5_next_module.glm5_next_builder,
         )
 
+    # Primus-owned: Qwen4-MoE (GDN + QSA hybrid with hyper-connections and n-gram PLE)
+    if model_type == "qwen4_moe":
+        qwen4_moe_module = importlib.import_module(
+            "primus.backends.megatron.core.models.qwen4_moe.qwen4_moe_builders"
+        )
+        log_rank_0(
+            "[Primus][MegatronCompat] Loaded Qwen4-MoE model_provider + builder "
+            f"from {qwen4_moe_module.__name__}"
+        )
+        return partial(
+            qwen4_moe_module.model_provider,
+            qwen4_moe_module.qwen4_moe_builder,
+        )
+
     # Primus-owned: DeepSeek-V4 (Phase 2 stub; full V4 wiring lands in Phase 3+)
     if model_type == "deepseek_v4":
         deepseek_v4_module = importlib.import_module(
