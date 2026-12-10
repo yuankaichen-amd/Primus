@@ -15,8 +15,9 @@ TP shards heads. ``linear_qkv`` is one column-parallel GEMM whose per-rank outpu
 head is ``[q (head_dim) | gate (head_dim)]``). ``o_proj`` is row-parallel. Under SP the indexer
 gets its own no-grad all-gather of the layer input.
 
-Context parallelism (planned): all-gather K/V and the index keys across CP, keep local
-queries, offset the selection to global packed indices (as Primus' GLM DSA does).
+Context parallelism (all-gather layout, see ``context_parallel.py``): K/V are rotated locally
+and all-gathered across CP (backward reduce-scatters their gradients), queries stay local, and
+the indexer selection is in global packed rows, as Primus' GLM DSA does.
 """
 
 from __future__ import annotations
@@ -33,9 +34,16 @@ from primus.backends.megatron.core.transformer.qwen4_moe.gdn import head_shared_
 from primus.backends.megatron.core.transformer.qwen4_moe.kernels.qsa_block_sparse_attn import (
     qsa_block_sparse_attention_triton,
 )
+from primus.backends.megatron.core.transformer.qwen4_moe.context_parallel import (
+    check_contiguous_shard,
+    cp_state,
+    gather_sequence,
+    local_token_offset,
+)
 from primus.backends.megatron.core.transformer.qwen4_moe.qsa_indexer import (
     PackedBlockLayout,
     Qwen4QSAIndexer,
+    packed_positions,
 )
 from primus.backends.megatron.core.transformer.qwen4_moe.rope import apply_partial_neox_rope
 
@@ -49,22 +57,35 @@ def _zc_rmsnorm_heads(x: Tensor, weight: Tensor, eps: float) -> Tensor:
 
 
 @torch.no_grad()
-def qsa_block_form(selection: Tensor, positions: Tensor, cu_seqlens: Tensor, compress_ratio: int):
+def qsa_block_form(
+    selection: Tensor,
+    positions: Tensor,
+    cu_seqlens: Tensor,
+    compress_ratio: int,
+    q_offset: int = 0,
+    total: Optional[int] = None,
+):
     """Indexer selection ``[T, budget]`` -> merged selection with the tail block, in the
-    block-bitmap form ``qsa_block_sparse_attention_triton`` consumes."""
+    block-bitmap form ``qsa_block_sparse_attention_triton`` consumes.
+
+    The queries are global packed rows ``[q_offset, q_offset + T)`` of a ``total``-token stream
+    (the CP-local slice under all-gather CP; the whole stream otherwise)."""
     T = positions.numel()
+    total = T if total is None else total
     r = compress_ratio
-    seq_start = torch.arange(T, device=positions.device) - positions
+    pack_rows = q_offset + torch.arange(T, device=positions.device)
+    seq_start = pack_rows - positions
     tail_pos = ((positions + 1) // r * r).unsqueeze(1) + torch.arange(r, device=positions.device).unsqueeze(0)
     tail_idx = torch.where(tail_pos <= positions.unsqueeze(1), seq_start.unsqueeze(1) + tail_pos, -1)
     merged = torch.cat([selection, tail_idx.to(selection.dtype)], dim=1)
-    pack_pos = torch.arange(T, device=positions.device).unsqueeze(1)
+    pack_pos = pack_rows.unsqueeze(1)
     ok = (merged >= seq_start.unsqueeze(1)) & (merged <= pack_pos) & (merged >= 0)
     merged = torch.where(ok, merged, torch.full_like(merged, -1))
 
-    layout = PackedBlockLayout(cu_seqlens, positions, r)
-    blk_base = layout.token_block_start.to(torch.int32)
-    tok_base = layout.token_start.to(torch.int32)
+    all_positions = positions if total == T else packed_positions(cu_seqlens, total, positions.device)
+    layout = PackedBlockLayout(cu_seqlens, all_positions, r)
+    blk_base = layout.token_block_start[q_offset : q_offset + T].to(torch.int32)
+    tok_base = layout.token_start[q_offset : q_offset + T].to(torch.int32)
     sel_bitmap = torch.zeros(T, layout.num_blocks, dtype=torch.uint8, device=positions.device)
     valid = merged >= 0
     if bool(valid.any()):
@@ -154,17 +175,23 @@ class Qwen4Attention(MegatronModule):
         cu = packed_seq_params.cu_seqlens_q if packed_seq_params is not None else None
         if cu is not None and b != 1:
             raise ValueError("packed Qwen4 attention expects micro-batch dim 1")
+        cp_size, cp_rank, cp_group = cp_state()
+        if cp_size > 1:
+            check_contiguous_shard(cu, s, cp_size, getattr(packed_seq_params, "cu_seqlens_host", None))
+        q_offset = local_token_offset(s, cp_rank)
         outs = []
         for i in range(b):
             pos = positions[i * s : (i + 1) * s] if positions.numel() == b * s else positions
             cu_i = cu if cu is not None else torch.tensor([0, s], device=q.device, dtype=torch.int32)
             qi = apply_partial_neox_rope(q[:, i], pos, inv_freq)
             ki = apply_partial_neox_rope(k[:, i], pos, inv_freq)
-            selection = self.indexer(indexer_in[:, i], pos, inv_freq, cu_i)
-            form = qsa_block_form(selection, pos, cu_i, self.compress_ratio)
-            o = qsa_block_sparse_attention_triton(
-                qi, ki, v[:, i], *form, self.softmax_scale, self.compress_ratio
-            )
+            vi = v[:, i]
+            if cp_group is not None:
+                ki = gather_sequence(ki, cp_group, grad=True)
+                vi = gather_sequence(vi, cp_group, grad=True)
+            selection = self.indexer(indexer_in[:, i], pos, inv_freq, cu_i, cp_group=cp_group, q_offset=q_offset)
+            form = qsa_block_form(selection, pos, cu_i, self.compress_ratio, q_offset=q_offset, total=ki.shape[0])
+            o = qsa_block_sparse_attention_triton(qi, ki, vi, *form, self.softmax_scale, self.compress_ratio)
             outs.append(o.to(qi.dtype).reshape(s, self.nq_local * d))
         out = torch.stack(outs, dim=1)
         out = out * torch.sigmoid(gate.reshape(s, b, self.nq_local * d))

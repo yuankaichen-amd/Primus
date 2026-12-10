@@ -38,6 +38,7 @@ def _qsa_bs_fwd_kernel(
     stride_ot,
     stride_oh,
     T,
+    S,
     NB,
     scale,
     GROUP: tl.constexpr,
@@ -73,7 +74,7 @@ def _qsa_bs_fwd_kernel(
     for i in range(0, n_tiles):
         kt = tl.load(KLIST + pid_t * stride_kl + i)
         offs_k = kt * BK + tl.arange(0, BK)
-        k_in = offs_k < T
+        k_in = offs_k < S
 
         # per-token block lookup: a packed sequence's blocks start at its own first token,
         # which need not be a multiple of BLK
@@ -148,6 +149,7 @@ def _qsa_bs_dq_kernel(
     stride_ot,
     stride_oh,
     T,
+    S,
     NB,
     scale,
     GROUP: tl.constexpr,
@@ -183,7 +185,7 @@ def _qsa_bs_dq_kernel(
     for i in range(0, n_tiles):
         kt = tl.load(KLIST + pid_t * stride_kl + i)
         offs_k = kt * BK + tl.arange(0, BK)
-        k_in = offs_k < T
+        k_in = offs_k < S
 
         # per-token block lookup, as in the forward kernel
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
@@ -247,6 +249,7 @@ def _qsa_bs_dkdv_kernel(
     stride_ot,
     stride_oh,
     T,
+    S,
     NB,
     scale,
     GROUP: tl.constexpr,
@@ -265,7 +268,7 @@ def _qsa_bs_dkdv_kernel(
 
     offs_k = pid_k * BK + tl.arange(0, BK)
     offs_d = tl.arange(0, D)
-    k_in = offs_k < T
+    k_in = offs_k < S
 
     k_tile = tl.load(
         K + offs_k[:, None] * stride_kt + kv_head * stride_kh + offs_d[None, :], mask=k_in[:, None], other=0.0
@@ -347,7 +350,9 @@ def selection_to_block_bitmap(indices: Tensor, num_tokens: int, block_size: int)
     return flags
 
 
-def _tile_mask(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk: int) -> Tensor:
+def _tile_mask(
+    sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk: int, num_keys: int | None = None
+) -> Tensor:
     """``[NQT, NKT]`` bool: some query in query tile ``i`` selected a block with a token in key tile ``j``.
 
     Key tiles are absolute token ranges ``[j * bk, (j + 1) * bk)``, as the kernels walk them.
@@ -356,7 +361,7 @@ def _tile_mask(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk
     """
     T, nb = sel.shape
     nqt = -(-T // bq)
-    nkt = -(-T // bk)
+    nkt = -(-(T if num_keys is None else num_keys) // bk)
     pad_q = nqt * bq - T
     if pad_q:
         sel = torch.nn.functional.pad(sel, (0, 0, 0, pad_q))
@@ -376,22 +381,26 @@ def _compact_tile_mask(mat: Tensor) -> tuple[Tensor, Tensor]:
     return order[:, :maxc].contiguous().to(torch.int32), cnt
 
 
-def build_tile_index(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk: int) -> tuple[Tensor, Tensor]:
+def build_tile_index(
+    sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk: int, num_keys: int | None = None
+) -> tuple[Tensor, Tensor]:
     """``[T, NB]`` block flags -> (``klist`` [NQT, maxc] int32, ``kcnt`` [NQT] int32).
 
     ``klist[i]`` lists, ascending, the key tiles that at least one query in query-tile
     ``i`` selected. Per-query exactness still comes from the in-kernel mask; this only
     decides which tiles are worth visiting.
     """
-    return _compact_tile_mask(_tile_mask(sel, block_first, block_last, bq, bk))
+    return _compact_tile_mask(_tile_mask(sel, block_first, block_last, bq, bk, num_keys))
 
 
-def build_tile_index_pair(sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk: int):
+def build_tile_index_pair(
+    sel: Tensor, block_first: Tensor, block_last: Tensor, bq: int, bk: int, num_keys: int | None = None
+):
     """Both directions of the tile map: (klist, kcnt) per query tile, (qlist, qcnt) per key tile.
 
     The transposed half is what lets dK/dV be keyed on the key tile and so avoid atomics.
     """
-    tile = _tile_mask(sel, block_first, block_last, bq, bk)
+    tile = _tile_mask(sel, block_first, block_last, bq, bk, num_keys)
     klist, kcnt = _compact_tile_mask(tile)
     qlist, qcnt = _compact_tile_mask(tile.t().contiguous())
     return klist, kcnt, qlist, qcnt
@@ -407,7 +416,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
         qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
         selc = sel.contiguous()
         BQ, BK = 64, 64
-        klist, kcnt = build_tile_index(selc, block_first, block_last, BQ, BK)
+        klist, kcnt = build_tile_index(selc, block_first, block_last, BQ, BK, S)
         o = torch.empty(T, Hq, D, device=q.device, dtype=torch.float32)
         lse = torch.empty(Hq, T, device=q.device, dtype=torch.float32)
         grid = (triton.cdiv(T, BQ), Hq)
@@ -435,6 +444,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             o.stride(0),
             o.stride(1),
             T,
+            S,
             selc.shape[1],
             scale,
             GROUP=group,
@@ -455,6 +465,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
     def backward(ctx, grad_out):
         qc, kc, vc, selc, lo, hi, blk_base, tok_base, block_first, block_last, o, lse = ctx.saved_tensors
         T, Hq, D = qc.shape
+        S = kc.shape[0]
         do = grad_out.contiguous().to(qc.dtype)
         # delta once, in torch: both backward kernels need it and neither should redo it
         delta = (do.float() * o.float()).sum(-1).transpose(0, 1).contiguous()
@@ -463,7 +474,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
         dv = torch.zeros(vc.shape, device=vc.device, dtype=torch.float32)
 
         BQ, BK = 64, 32
-        klist, kcnt, qlist, qcnt = build_tile_index_pair(selc, block_first, block_last, BQ, BK)
+        klist, kcnt, qlist, qcnt = build_tile_index_pair(selc, block_first, block_last, BQ, BK, S)
         common = (
             qc.stride(0),
             qc.stride(1),
@@ -494,6 +505,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             do.stride(0),
             do.stride(1),
             T,
+            S,
             selc.shape[1],
             ctx.scale,
             GROUP=ctx.group,
@@ -504,7 +516,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             num_warps=8,
             num_stages=1,
         )
-        _qsa_bs_dkdv_kernel[(triton.cdiv(T, BK), kc.shape[1])](
+        _qsa_bs_dkdv_kernel[(triton.cdiv(S, BK), kc.shape[1])](
             qc,
             kc,
             vc,
@@ -525,6 +537,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             do.stride(0),
             do.stride(1),
             T,
+            S,
             selc.shape[1],
             ctx.scale,
             GROUP=ctx.group,

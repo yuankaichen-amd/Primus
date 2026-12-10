@@ -21,8 +21,8 @@ gathers the full sequence, computes the increment redundantly on every TP rank, 
 own shard. Its parameters therefore see identical full gradients on every rank and are not
 TP-reduced.
 
-Context parallelism (planned): compute the ids on the full sequence before the CP split, and
-all-gather the conv halo.
+Context parallelism (all-gather layout): the ids are computed on the CP-gathered ``input_ids``,
+and the conv's look-back rows come from the previous rank as a halo (``_forward_cp``).
 
 Ported from miles' ``qwen3_8_next/ops/ple.py``.
 """
@@ -38,6 +38,12 @@ from megatron.core import tensor_parallel
 from megatron.core.transformer.module import MegatronModule
 from torch import Tensor
 
+from primus.backends.megatron.core.transformer.qwen4_moe.context_parallel import (
+    check_contiguous_shard,
+    cp_state,
+    gather_sequence,
+    halo_from_previous_rank,
+)
 from primus.backends.megatron.core.transformer.qwen4_moe.kernels.ple_gather import gather_ple_rows
 from primus.backends.megatron.core.transformer.qwen4_moe.kernels.ple_triton import ple_gate_conv_triton
 
@@ -249,7 +255,48 @@ class Qwen4PLE(MegatronModule):
             torch.zeros(wide, 1, int(config.ple_conv_kernel_size), device=device, dtype=dtype)
         )
 
-    def forward(self, streams: Tensor, input_ids: Tensor, cu_seqlens: Optional[Tensor]) -> Tensor:
+    def _increment(self, streams: Tensor, ids: Tensor, segments: Tensor) -> Tensor:
+        with torch.no_grad():
+            emb = self.ple_embedding(ids)
+        return ple_gate_conv_triton(
+            streams,
+            self.key_proj(emb),
+            self.value_proj(emb),
+            self.norm_key_weight,
+            self.norm_query_weight,
+            self.norm_conv_weight,
+            self.conv1d_weight,
+            self.n,
+            self.eps,
+            self.conv_dilation,
+            segments,
+        )
+
+    def _forward_cp(self, streams, input_ids, cu_seqlens, cu_seqlens_host, cp_group, cp_rank) -> Tensor:
+        """All-gather CP: ``streams`` ``[s, n*C]`` and ``input_ids`` ``[s]`` are this rank's slice.
+
+        The n-gram ids come from the gathered ``input_ids``. The conv reaches ``halo`` tokens back,
+        so every rank runs on ``[halo | local]`` with the previous rank's last stream rows as the
+        halo; rank 0's (zero) halo is cut off by the boundary at global row 0.
+        """
+        s = streams.shape[0]
+        halo = (int(self.conv1d_weight.shape[-1]) - 1) * self.conv_dilation
+        start = s * cp_rank
+        win_start = start - halo
+        with torch.no_grad():
+            all_ids = self.ple_embedding.compute_ngram_ids(gather_sequence(input_ids, cp_group, grad=False), cu_seqlens)
+            rows = torch.arange(win_start, start + s, device=all_ids.device).clamp_min(0)
+            ids = all_ids.index_select(0, rows)
+        window = torch.cat([halo_from_previous_rank(streams, halo, cp_group), streams], dim=0)
+        bounds = cu_seqlens_host if cu_seqlens_host is not None else cu_seqlens.tolist()
+        width = halo + s
+        cuts = sorted({0, width} | {int(c) - win_start for c in bounds if win_start < int(c) < start + s})
+        segments = torch.tensor(cuts, dtype=torch.int32, device=streams.device)
+        return self._increment(window, ids, segments)[halo:]
+
+    def forward(
+        self, streams: Tensor, input_ids: Tensor, cu_seqlens: Optional[Tensor], cu_seqlens_host=None
+    ) -> Tensor:
         """``streams`` ``[s(/tp), b, n*C]``, ``input_ids`` ``[b, s]`` -> increment ``[s(/tp), b, n*C]``."""
         sp = bool(self.config.sequence_parallel) and self.tp_group is not None and self.tp_group.size() > 1
         full = streams
@@ -260,6 +307,14 @@ class Qwen4PLE(MegatronModule):
         s, b = full.shape[:2]
         if cu_seqlens is not None and b != 1:
             raise ValueError("packed Qwen4 PLE expects micro-batch dim 1")
+        cp_size, cp_rank, cp_group = cp_state()
+        if cp_group is not None:
+            check_contiguous_shard(cu_seqlens, s, cp_size, cu_seqlens_host)
+            out = self._forward_cp(full[:, 0], input_ids[0, :s], cu_seqlens, cu_seqlens_host, cp_group, cp_rank)
+            out = out.unsqueeze(1)
+            if sp:
+                out = tensor_parallel.scatter_to_sequence_parallel_region(out, group=self.tp_group)
+            return out
         outs = []
         for i in range(b):
             with torch.no_grad():

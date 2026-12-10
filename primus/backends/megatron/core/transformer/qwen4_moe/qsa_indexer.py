@@ -101,23 +101,45 @@ class Qwen4QSAIndexer(MegatronModule):
                 p.requires_grad_(False)
 
     @torch.no_grad()
-    def forward(self, hidden_states: Tensor, positions: Tensor, inv_freq: Tensor, cu_seqlens: Optional[Tensor]) -> Tensor:
-        """``[T, hidden] -> [T, token_topk]`` int32 packed-buffer token indices (``-1`` unused)."""
-        T = hidden_states.shape[0]
-        if cu_seqlens is None or cu_seqlens.numel() < 2:
-            cu_seqlens = torch.tensor([0, T], device=hidden_states.device)
-        layout = PackedBlockLayout(cu_seqlens, positions, self.compress_ratio)
+    def forward(
+        self,
+        hidden_states: Tensor,
+        positions: Tensor,
+        inv_freq: Tensor,
+        cu_seqlens: Optional[Tensor],
+        cp_group=None,
+        q_offset: int = 0,
+    ) -> Tensor:
+        """``[T, hidden] -> [T, token_topk]`` int32 packed-buffer token indices (``-1`` unused).
 
+        Under all-gather CP, ``hidden_states`` and ``positions`` are this rank's contiguous slice
+        starting at global row ``q_offset``; the compressed keys cover the CP-gathered stream and
+        the returned indices are global packed rows.
+        """
+        T = hidden_states.shape[0]
         qk = self.index_qk_proj(hidden_states)
         split = self.n_heads * self.head_dim
         q = _zc_rmsnorm(qk[..., :split].reshape(T, self.n_heads, self.head_dim), self.q_layernorm_weight, self.eps)
         token_k = qk[..., split:].reshape(T, self.head_dim)
+        all_positions = positions
+        if cp_group is not None:
+            from primus.backends.megatron.core.transformer.qwen4_moe.context_parallel import gather_sequence
+
+            token_k = gather_sequence(token_k, cp_group, grad=False)
+            all_positions = packed_positions(cu_seqlens, token_k.shape[0], positions.device)
+        total = token_k.shape[0]
+        if cu_seqlens is None or cu_seqlens.numel() < 2:
+            cu_seqlens = torch.tensor([0, total], device=hidden_states.device)
+        layout = PackedBlockLayout(cu_seqlens, all_positions, self.compress_ratio)
+        rows = slice(q_offset, q_offset + T)
+        token_block_start = layout.token_block_start[rows]
+        token_start = layout.token_start[rows]
 
         acc = torch.float32
         summed = torch.zeros(layout.num_blocks, self.head_dim, dtype=acc, device=token_k.device)
         summed.index_add_(0, layout.token_block, token_k.to(acc))
         counts = torch.zeros(layout.num_blocks, 1, dtype=acc, device=token_k.device)
-        counts.index_add_(0, layout.token_block, torch.ones(T, 1, dtype=acc, device=token_k.device))
+        counts.index_add_(0, layout.token_block, torch.ones(total, 1, dtype=acc, device=token_k.device))
         block_k = (summed / counts.clamp_min(1)).to(token_k.dtype)
         block_k = _zc_rmsnorm(block_k, self.k_layernorm_weight, self.eps)
 
@@ -126,20 +148,25 @@ class Qwen4QSAIndexer(MegatronModule):
             block_k.unsqueeze(1), layout.block_local * self.compress_ratio, inv_freq
         ).squeeze(1)
 
-        scores = torch.einsum("mhd,nd->mnh", q.float(), block_k.float())
-        logits = torch.relu(scores).sum(dim=-1) / math.sqrt(self.head_dim)
+        k = min(self.block_topk, layout.num_blocks)
         blocks = torch.arange(layout.num_blocks, device=positions.device).unsqueeze(0)
-        lo = layout.token_block_start.unsqueeze(1)
-        first_invalid = lo + ((positions + 1) // self.compress_ratio).unsqueeze(1)
-        logits = logits.masked_fill(~((blocks >= lo) & (blocks < first_invalid)), float("-inf"))
-
-        k = min(self.block_topk, logits.shape[-1])
-        block_scores, block_idx = torch.topk(logits, k, dim=-1)
-        block_idx = block_idx.masked_fill(block_scores == float("-inf"), -1)
+        block_k = block_k.float()
+        block_idx = torch.empty(T, k, dtype=torch.long, device=positions.device)
+        # [chunk, num_blocks, heads] fp32 scores; chunk the queries to bound it on long CP streams.
+        chunk = max(1, (1 << 28) // max(1, layout.num_blocks * self.n_heads))
+        for c0 in range(0, T, chunk):
+            c1 = min(T, c0 + chunk)
+            scores = torch.einsum("mhd,nd->mnh", q[c0:c1].float(), block_k)
+            logits = torch.relu(scores).sum(dim=-1) / math.sqrt(self.head_dim)
+            lo = token_block_start[c0:c1].unsqueeze(1)
+            first_invalid = lo + ((positions[c0:c1] + 1) // self.compress_ratio).unsqueeze(1)
+            logits = logits.masked_fill(~((blocks >= lo) & (blocks < first_invalid)), float("-inf"))
+            block_scores, idx = torch.topk(logits, k, dim=-1)
+            block_idx[c0:c1] = idx.masked_fill(block_scores == float("-inf"), -1)
         offsets = torch.arange(self.compress_ratio, device=block_idx.device)
-        block_local = block_idx - layout.token_block_start.unsqueeze(-1)
-        tokens = layout.token_start.unsqueeze(-1).unsqueeze(-1) + (block_local.unsqueeze(-1) * self.compress_ratio + offsets)
+        block_local = block_idx - token_block_start.unsqueeze(-1)
+        tokens = token_start.unsqueeze(-1).unsqueeze(-1) + (block_local.unsqueeze(-1) * self.compress_ratio + offsets)
         tokens = tokens.masked_fill(block_idx.unsqueeze(-1) < 0, -1).flatten(-2)
-        tokens = tokens.masked_fill(tokens > (layout.token_start + positions).unsqueeze(-1), -1)
-        tokens = tokens.masked_fill(tokens < layout.token_start.unsqueeze(-1), -1)
+        tokens = tokens.masked_fill(tokens > (token_start + positions).unsqueeze(-1), -1)
+        tokens = tokens.masked_fill(tokens < token_start.unsqueeze(-1), -1)
         return tokens[..., : self.token_topk].to(torch.int32)

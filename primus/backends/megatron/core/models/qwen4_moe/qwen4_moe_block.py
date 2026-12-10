@@ -38,6 +38,11 @@ from megatron.core.utils import make_viewless_tensor
 from torch import Tensor, nn
 
 from primus.backends.megatron.core.transformer.qwen4_moe.attention import Qwen4Attention
+from primus.backends.megatron.core.transformer.qwen4_moe.context_parallel import (
+    check_contiguous_shard,
+    cp_state,
+    global_positions,
+)
 from primus.backends.megatron.core.transformer.qwen4_moe.gdn import Qwen4GatedDeltaNet
 from primus.backends.megatron.core.transformer.qwen4_moe.hyper_connection import Qwen4HyperConnection
 from primus.backends.megatron.core.transformer.qwen4_moe.ple import Qwen4PLE
@@ -139,7 +144,7 @@ class Qwen4MoeLayer(TransformerLayer):
             if input_ids is None:
                 raise RuntimeError(f"layer {self.layer_idx} carries the PLE but received no input_ids")
             cu = packed_seq_params.cu_seqlens_q if packed_seq_params is not None else None
-            x = x + self.ple(x, input_ids, cu)
+            x = x + self.ple(x, input_ids, cu, getattr(packed_seq_params, "cu_seqlens_host", None))
 
         a, inject = self.attn_hyper_connection(x)
         if self.is_linear_attention:
@@ -242,6 +247,10 @@ class Qwen4MoeTransformerBlock(TransformerBlock):
         if self.config.sequence_parallel:
             s *= self.tp_group.size()
         cu = packed_seq_params.cu_seqlens_q if packed_seq_params is not None else None
+        cp_size, cp_rank, _ = cp_state()
+        if cp_size > 1:
+            check_contiguous_shard(cu, s, cp_size, getattr(packed_seq_params, "cu_seqlens_host", None))
+            return global_positions(cu, s, cp_rank, cp_size)
         return packed_positions(cu, s, x.device)
 
     def forward(

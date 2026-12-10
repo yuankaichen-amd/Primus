@@ -15,8 +15,8 @@ Differences from ``hybrid/gated_delta_net.py``: packed ``cu_seqlens`` (the RL ba
 packed), the output gate activation is ``linear_output_gate_type`` (sigmoid for Qwen4), and the
 gated norm is fla's ``FusedRMSNormGated`` (plain ``weight``, not zero-centred).
 
-Context parallelism (planned): fla's state-passing CP over a contiguous packed shard, with
-the zigzag <-> packed relayout around this module; ``self.cp_context`` is the hook.
+Context parallelism: fla's state-passing CP over this rank's contiguous all-gather shard (see
+``context_parallel.py``), built from the global ``cu_seqlens``.
 """
 
 from __future__ import annotations
@@ -32,6 +32,10 @@ from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 from torch import Tensor
 
 from primus.backends.megatron.core.transformer.glm5_next.fp32_params import KeepFp32ParamsMixin
+from primus.backends.megatron.core.transformer.qwen4_moe.context_parallel import (
+    check_contiguous_shard,
+    cp_state,
+)
 
 __all__ = ["Qwen4GatedDeltaNet", "head_shared_weight"]
 
@@ -122,7 +126,23 @@ class Qwen4GatedDeltaNet(KeepFp32ParamsMixin, MegatronModule):
             skip_bias_add=True,
             tp_group=tp_group,
         )
-        self.cp_context = None
+        self.conv_kernel_size = int(config.linear_conv_kernel_dim)
+
+    def _cp_context(self, cu_seqlens: Optional[Tensor], local_len: int, packed_seq_params):
+        cp_size, _, cp_group = cp_state()
+        if cp_size == 1:
+            return None
+        host = getattr(packed_seq_params, "cu_seqlens_host", None)
+        check_contiguous_shard(cu_seqlens, local_len, cp_size, host)
+        from fla.ops.cp import build_cp_context
+
+        kwargs = {"cu_seqlens_cpu": torch.as_tensor(host, dtype=torch.int64)} if host is not None else {}
+        return build_cp_context(
+            cu_seqlens=cu_seqlens.to(dtype=torch.int32),
+            group=cp_group,
+            conv1d_kernel_size=self.conv_kernel_size,
+            **kwargs,
+        )
 
     def forward(self, hidden_states: Tensor, packed_seq_params: Optional[PackedSeqParams] = None) -> Tensor:
         """``hidden_states`` ``[s(/tp), 1, h]`` packed -> ``[s(/tp), 1, h]``."""
@@ -131,10 +151,15 @@ class Qwen4GatedDeltaNet(KeepFp32ParamsMixin, MegatronModule):
         if b != 1 and packed_seq_params is not None:
             raise ValueError("packed GDN expects micro-batch dim 1")
         cu_seqlens = packed_seq_params.cu_seqlens_q if packed_seq_params is not None else None
+        cp_context = self._cp_context(cu_seqlens, s, packed_seq_params)
+        cp_kwargs = {}
+        if cp_context is not None:
+            cu_seqlens = cp_context.cu_seqlens
+            cp_kwargs["cp_context"] = cp_context
         proj = proj.transpose(0, 1)  # [b, s, d]
         q, k, v, z, beta, alpha = torch.split(proj, self.split_sizes, dim=-1)
 
-        qkv, _ = self.conv1d(x=torch.cat([q, k, v], dim=-1).contiguous(), cu_seqlens=cu_seqlens)
+        qkv, _ = self.conv1d(x=torch.cat([q, k, v], dim=-1).contiguous(), cu_seqlens=cu_seqlens, **cp_kwargs)
         q, k, v = torch.split(qkv, [self.key_dim_local, self.key_dim_local, self.value_dim_local], dim=-1)
         q = q.reshape(b, s, self.nk_local, self.head_k_dim)
         k = k.reshape(b, s, self.nk_local, self.head_k_dim)
@@ -156,6 +181,7 @@ class Qwen4GatedDeltaNet(KeepFp32ParamsMixin, MegatronModule):
             output_final_state=False,
             use_qk_l2norm_in_kernel=True,
             cu_seqlens=cu_seqlens,
+            **cp_kwargs,
         )
         out = self._rms_norm_gated(
             out.reshape(-1, self.head_v_dim),
