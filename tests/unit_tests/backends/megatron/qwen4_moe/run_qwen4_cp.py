@@ -287,6 +287,98 @@ def grad_sq_norm(model, group=None) -> float:
     return float(sum(g.float().pow(2).sum() for g in grads)) ** 0.5
 
 
+class Probe:
+    """``--dump``: per-token relative error of every layer's output streams and the QSA
+    indexer's selection overlap, CP vs the CP=1 reference."""
+
+    def __init__(self, model, group, cp: int):
+        self.group, self.cp, self.phase = group, cp, None
+        self.ref, self.layer_rel, self.sel_ref, self.sel_overlap = {}, {}, {}, {}
+        for layer in model.decoder.layers:
+            i = int(layer.layer_idx)
+            layer.register_forward_hook(lambda m, a, o, i=i: self._layer(i, o))
+            if not layer.is_linear_attention:
+                layer.self_attn.indexer.register_forward_hook(lambda m, a, o, i=i: self._sel(i, o))
+
+    def _gather(self, x):
+        out = x.new_empty((x.shape[0] * self.cp, *x.shape[1:]))
+        dist.all_gather_into_tensor(out, x.contiguous(), group=self.group)
+        return out
+
+    @torch.no_grad()
+    def _layer(self, i, out):
+        h = (out[0] if isinstance(out, tuple) else out).detach()[:, 0]
+        if self.phase == "ref":
+            self.ref[i] = h.clone()
+        elif self.phase == "cp":
+            full, ref = self._gather(h).float(), self.ref.pop(i).float()
+            self.layer_rel[i] = ((full - ref).norm(dim=-1) / ref.norm(dim=-1).clamp_min(1e-6)).cpu()
+
+    @torch.no_grad()
+    def _sel(self, i, out):
+        if self.phase == "ref":
+            self.sel_ref[i] = out.clone()
+        elif self.phase == "cp":
+            full, ref = self._gather(out), self.sel_ref.pop(i)
+            T, B = ref.shape
+            rows = torch.arange(T, device=ref.device).unsqueeze(1).expand(T, B)
+            vr, vc = ref >= 0, full >= 0
+            hit = torch.isin((rows * T + full.long())[vc], (rows * T + ref.long())[vr]).float()
+            hits = torch.zeros(T, device=ref.device).index_add_(0, rows[vc], hit)
+            denom = torch.maximum(vr.sum(1), vc.sum(1)).clamp_min(1).float()
+            self.sel_overlap[i] = (hits / denom).cpu()
+
+
+def diagnose(probe, cfg, cu, total, s, mask, ref_lp, ref2_lp, mb1_lp, cp_lp) -> dict:
+    """Bucketed CP diffs vs the noise floors (CP=1 rerun and packed vs micro-batch 1)."""
+    from primus.backends.megatron.core.transformer.qwen4_moe.qsa_indexer import packed_positions
+
+    cu_t = torch.tensor(cu)
+    pos = packed_positions(cu_t, total, "cpu")
+    row = torch.arange(total)
+    seq = torch.bucketize(row, cu_t[1:], right=True)
+    since_boundary = torch.where(row >= s, row % s, torch.full_like(row, 1 << 30))
+    valid = mask.cpu() > 0
+    d_cp = (cp_lp - ref_lp).abs().cpu()
+    budget = int(cfg.indexer_budget)
+    buckets = {
+        "all": valid,
+        "pos<budget": valid & (pos < budget),
+        "pos>=budget": valid & (pos >= budget),
+        "<64 after shard boundary": valid & (since_boundary < 64),
+        ">=64 after shard boundary": valid & (since_boundary >= 64),
+        "seq straddles a boundary": valid & torch.isin(seq, seq[row % s == 0][1:]),
+    }
+    floors = {"cp1_rerun": (ref2_lp - ref_lp).abs().cpu(), "mb1_vs_packed": (mb1_lp - ref_lp).abs().cpu()}
+
+    def stat(d, m):
+        return {"n": int(m.sum()), "mean": float(d[m].mean()) if m.any() else None,
+                "max": float(d[m].max()) if m.any() else None}
+
+    out = {"logprob": {k: {"cp": stat(d_cp, m), **{f: stat(v, m) for f, v in floors.items()}} for k, m in buckets.items()}}
+    out["layer_rel_err"] = {
+        str(i): {k: float(r[m].mean()) for k, m in buckets.items() if m.any()} for i, r in sorted(probe.layer_rel.items())
+    }
+    for i, ov in probe.sel_overlap.items():
+        same = valid & (ov >= 1.0)
+        out[f"indexer_layer{i}"] = {
+            "mean_overlap": float(ov[valid].mean()),
+            "tokens_with_any_change": int((valid & (ov < 1.0)).sum()),
+            "changed_tokens_pos>=budget": int((valid & (ov < 1.0) & (pos >= budget)).sum()),
+            "logprob_cp_mad_same_selection": stat(d_cp, same),
+            "logprob_cp_mad_changed_selection": stat(d_cp, valid & (ov < 1.0)),
+        }
+    top = torch.topk(torch.where(valid, d_cp, torch.zeros_like(d_cp)), 20).indices
+    out["top_tokens"] = [
+        {"row": int(r), "seq": int(seq[r]), "pos": int(pos[r]), "since_boundary": int(since_boundary[r]),
+         "diff": float(d_cp[r]), "ref_logprob": float(ref_lp[r]),
+         "layer_rel": {str(i): float(v[r]) for i, v in probe.layer_rel.items()},
+         "overlap": {str(i): float(v[r]) for i, v in probe.sel_overlap.items()}}
+        for r in top.tolist()
+    ]
+    return out
+
+
 def run(args) -> dict:
     rank, cp = init_dist()
     tmp = None
@@ -300,6 +392,8 @@ def run(args) -> dict:
         cfg, vocab, eos = ckpt_config(cp, args.hf, args.layers)
         total = args.tokens
         lengths = [5000, 3100, 9000, 700, 2500, 6100, 17, 4300]
+    if args.lengths:
+        lengths = [int(x) for x in args.lengths.split(",")]
     if total % cp or total < sum(lengths):
         raise ValueError(f"{total} packed tokens: need a multiple of CP={cp} holding {sum(lengths)}")
 
@@ -324,19 +418,34 @@ def run(args) -> dict:
         for p in model.parameters():
             p.grad = None
 
+    group = parallel_state.get_context_parallel_group()
+    probe = Probe(model, group, cp) if args.dump else None
+
+    def phase(name):
+        if probe is not None:
+            probe.phase = name
+
     with cp_disabled():
+        phase("ref")
         ref_tl = token_loss(model, tokens, labels, cu)
+        phase(None)
         ref_loss = (ref_tl * mask).sum() / n_tok
         ref_loss.backward()
         ref_gn = grad_sq_norm(model)
         ref_logprob = -ref_tl.detach()
         zero()
+        ref2_logprob = None
+        if probe is not None:
+            with torch.no_grad():
+                ref2_logprob = -token_loss(model, tokens, labels, cu)
 
         mb_loss = 0.0
+        mb_logprob = torch.zeros_like(ref_logprob)
         for lo, hi in zip(cu[:-1], cu[1:]):
             if float(mask[lo:hi].sum()) == 0:
                 continue
             tl = token_loss(model, tokens[lo:hi], labels[lo:hi], [0, hi - lo])
+            mb_logprob[lo:hi] = -tl.detach()
             part = (tl * mask[lo:hi]).sum() / n_tok
             part.backward()
             mb_loss += float(part)
@@ -345,8 +454,9 @@ def run(args) -> dict:
 
     s = total // cp
     rows = slice(rank * s, (rank + 1) * s)
-    group = parallel_state.get_context_parallel_group()
+    phase("cp")
     tl = token_loss(model, tokens[rows], labels[rows], cu)
+    phase(None)
     loss_local = (tl * mask[rows]).sum() / n_tok
     loss_local.backward()
     cp_gn = grad_sq_norm(model, group)
@@ -370,12 +480,29 @@ def run(args) -> dict:
         "cp_grad_norm": cp_gn,
         "logprob_mean_abs_diff": float(diff.mean()),
         "logprob_max_abs_diff": float(diff.max()),
+        "mb1_logprob_mean_abs_diff": float((mb_logprob - ref_logprob).abs()[valid].mean()),
+        "mb1_logprob_max_abs_diff": float((mb_logprob - ref_logprob).abs()[valid].max()),
         "batching_loss_rel": abs(mb_loss - float(ref_loss)) / abs(float(ref_loss)),
         "batching_grad_rel": abs(mb_gn - ref_gn) / ref_gn,
         "cp_grad_rel": abs(cp_gn - ref_gn) / ref_gn,
     }
     res["pass_cp"] = res["logprob_mean_abs_diff"] <= LOGPROB_TOL and res["cp_grad_rel"] <= CP_GRAD_TOL
     res["pass_batching"] = res["batching_loss_rel"] <= BATCHING_TOL and res["batching_grad_rel"] <= BATCHING_TOL
+    if probe is not None and rank == 0:
+        os.makedirs(args.dump, exist_ok=True)
+        torch.save(
+            {"cu": cu, "s": s, "budget": int(cfg.indexer_budget), "mask": mask.cpu(), "ref": ref_logprob.cpu(),
+             "ref2": ref2_logprob.cpu(), "mb1": mb_logprob.cpu(), "cp": logprob.cpu(),
+             "layer_rel": probe.layer_rel, "sel_overlap": probe.sel_overlap, "result": res},
+            os.path.join(args.dump, f"{args.mode}_cp{cp}.pt"),
+        )
+        try:
+            diag = diagnose(probe, cfg, cu, total, s, mask, ref_logprob, ref2_logprob, mb_logprob, logprob)
+            print("QWEN4_CP_DIAG " + json.dumps(diag), flush=True)
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
     return res
 
 
@@ -385,6 +512,8 @@ def main() -> int:
     ap.add_argument("--hf", default=os.environ.get("QWEN4_HF_CHECKPOINT"))
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--tokens", type=int, default=0, help="packed tokens over all CP ranks")
+    ap.add_argument("--dump", default=None, help="write per-token/per-layer CP diagnostics here")
+    ap.add_argument("--lengths", default=None, help="comma-separated packed sequence lengths")
     args = ap.parse_args()
     if args.mode == "ckpt" and (not args.hf or not args.tokens):
         ap.error("--mode ckpt needs --hf and --tokens")
