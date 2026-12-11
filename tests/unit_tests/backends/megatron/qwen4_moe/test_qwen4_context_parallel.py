@@ -44,6 +44,17 @@ def test_ple_layer_ids_are_one_based():
     assert cfg.layer_types == ["linear_attention"] * 3 + ["full_attention"]
 
 
+def test_dist_checkpoint_keys_heterogeneous_layers_individually():
+    from primus.backends.megatron.core.models.qwen4_moe.qwen4_moe_transformer_config import (
+        Qwen4MoeTransformerConfig,
+    )
+
+    cfg = Qwen4MoeTransformerConfig(
+        num_layers=4, hidden_size=64, num_attention_heads=4, ple_layer_ids=[2], num_moe_experts=4
+    )
+    assert cfg.hetereogenous_dist_checkpoint is True
+
+
 def test_check_contiguous_shard():
     from primus.backends.megatron.core.transformer.qwen4_moe.context_parallel import check_contiguous_shard
 

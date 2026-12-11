@@ -103,6 +103,9 @@ class Qwen4MoeTransformerConfig(TransformerConfig):
             raise ValueError("Qwen4 uses neox (non-interleaved) RoPE")
         # PP carrier and the shared GLM-5.3 PP-shape patch read ``hc_mult``.
         self.hc_mult = int(self.hc_count)
+        # GDN and QSA layers (and the PLE layer) hold different parameters, so dist-checkpointing
+        # must key layers by global index instead of stacking them along a layer axis.
+        self.hetereogenous_dist_checkpoint = True
         super().__post_init__()
 
     def is_linear_attention_layer(self, layer_idx: int) -> bool:
