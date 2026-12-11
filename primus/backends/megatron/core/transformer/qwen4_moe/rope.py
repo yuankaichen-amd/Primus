@@ -26,11 +26,13 @@ def rope_inv_freq(rotary_dim: int, base: float, device=None) -> Tensor:
 def apply_partial_neox_rope(x: Tensor, positions: Tensor, inv_freq: Tensor) -> Tensor:
     """``x`` ``[T, heads, head_dim]``; rotates the leading ``2 * len(inv_freq)`` dims.
 
-    Rounding follows HF: fp32 angles, cos/sin cast to ``x.dtype``, then ``x.dtype`` math.
+    Rounding follows SGLang's rollout (fp32 cos/sin cache, fp32 rotation, one cast to
+    ``x.dtype``), not HF's bf16 cos/sin and bf16 math: RL compares against rollout log-probs.
     """
     half = inv_freq.shape[0]
-    freqs = positions.float().unsqueeze(-1) * inv_freq.to(positions.device).unsqueeze(0)  # [T, half]
-    cos = freqs.cos().to(x.dtype).unsqueeze(-2)
-    sin = freqs.sin().to(x.dtype).unsqueeze(-2)
-    x1, x2, rest = x[..., :half], x[..., half : 2 * half], x[..., 2 * half :]
-    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin, rest], dim=-1)
+    freqs = positions.float().unsqueeze(-1) * inv_freq.to(positions.device).float().unsqueeze(0)  # [T, half]
+    cos = freqs.cos().unsqueeze(-2)
+    sin = freqs.sin().unsqueeze(-2)
+    x1, x2, rest = x[..., :half].float(), x[..., half : 2 * half].float(), x[..., 2 * half :]
+    rotated = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(x.dtype)
+    return torch.cat([rotated, rest], dim=-1)

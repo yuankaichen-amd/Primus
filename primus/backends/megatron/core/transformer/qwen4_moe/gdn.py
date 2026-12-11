@@ -37,7 +37,19 @@ from primus.backends.megatron.core.transformer.qwen4_moe.context_parallel import
     cp_state,
 )
 
-__all__ = ["Qwen4GatedDeltaNet", "head_shared_weight"]
+__all__ = ["Qwen4GatedDeltaNet", "gdn_decay", "head_shared_weight"]
+
+
+def gdn_decay(A_log: Tensor, dt_bias: Tensor, alpha: Tensor) -> Tensor:
+    """fp32 log-decay ``g = -exp(A_log) * softplus(alpha + dt_bias)``.
+
+    SGLang holds dt_bias in bf16 (A_log stays fp32), so the rollout gates with the bf16-rounded
+    value of the fp32 master. The rounding is straight-through: the master's fp32 gradient is
+    not rounded to bf16 on the way back.
+    """
+    dt_bias = dt_bias.float()
+    dt_bias = dt_bias + (dt_bias.to(torch.bfloat16).float() - dt_bias).detach()
+    return -A_log.float().exp() * F.softplus(alpha.float() + dt_bias)
 
 
 def head_shared_weight(weight: Tensor, tp_group) -> Tensor:
@@ -49,7 +61,7 @@ def head_shared_weight(weight: Tensor, tp_group) -> Tensor:
 
 
 class Qwen4GatedDeltaNet(KeepFp32ParamsMixin, MegatronModule):
-    # HF ``mamba_ssm_dtype: float32``; SGLang keeps both in fp32 too.
+    # HF ``mamba_ssm_dtype: float32``. SGLang keeps A_log in fp32 but dt_bias in bf16.
     _fp32_param_names = ("A_log", "dt_bias")
 
     def __init__(self, config, layer_number: int, tp_group=None) -> None:
@@ -170,7 +182,7 @@ class Qwen4GatedDeltaNet(KeepFp32ParamsMixin, MegatronModule):
             k = k.repeat_interleave(rep, dim=2)
 
         beta = beta.sigmoid()
-        g = -self.A_log.float().exp() * F.softplus(alpha.float() + self.dt_bias)
+        g = gdn_decay(self.A_log, self.dt_bias, alpha)
         out, _ = self._chunk_gated_delta_rule(
             q.contiguous(),
             k.contiguous(),
