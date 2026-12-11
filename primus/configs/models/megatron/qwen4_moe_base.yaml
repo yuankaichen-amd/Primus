@@ -15,6 +15,7 @@ model_type: qwen4_moe
 tokenizer_type: HuggingFaceTokenizer
 normalization: RMSNorm
 norm_epsilon: 1.0e-6
+layernorm_epsilon: 1.0e-6         # the TransformerConfig field every Qwen4 module reads (HF rms_norm_eps)
 
 # Primus owns attention, GDN, RoPE and the norms (hc_norm is the pre-block norm);
 # the upstream variants stay off.
@@ -37,6 +38,7 @@ attention_dropout: 0.0
 # ---- RoPE (partial neox; HF interleaved mRoPE reduces to it for text) ----
 partial_rotary_factor: 0.25
 rope_theta: 10000000.0
+rotary_base: 10000000             # unused (Qwen4 applies RoPE from rope_theta); kept equal so args match
 
 # ---- gated delta net ----
 linear_conv_kernel_dim: 4
